@@ -1,0 +1,886 @@
+// Main diagram — step-through interactive visualisation of the BUas
+// home-team / blocks / themes structure.
+//
+// Layout: every avatar is absolutely positioned inside a fixed canvas
+// (1280x720). Each step recomputes target (x, y, scale, opacity) for
+// every person id; CSS transitions on transform handle the animation.
+
+const STAGE_W = 1280;
+const STAGE_H = 720;
+
+// Per-year block → theme order. Y2 reorders so the four themes don't sit
+// in the same column as Y1 — they slot into different blocks year by year.
+const BLOCK_THEME_ORDER = {
+  y1:  ["TED", "DDE", "TMO", "THO"],
+  y2:  ["TED", "DDE", "TMO", "THO"],
+  y34: ["TED", "DDE", "TMO", "THO"],
+};
+function themeForBlock(yk, bi) {
+  const key = BLOCK_THEME_ORDER[yk][bi];
+  return THEMES.find((t) => t.key === key);
+}
+
+// ---------- helpers ----------
+function clusterPositions(count, cx, cy, radius) {
+  // soft hexagonal-ish cluster
+  const out = [];
+  if (count === 1) return [{ x: cx, y: cy }];
+  // first one at center, rest in rings
+  const ringSizes = [1, 6, 12, 18];
+  let placed = 0;
+  let ring = 0;
+  while (placed < count) {
+    const ringCount = Math.min(ringSizes[ring] || 18, count - placed);
+    if (ring === 0) {
+      out.push({ x: cx, y: cy });
+      placed += 1;
+    } else {
+      for (let i = 0; i < ringCount; i++) {
+        const a = (i / ringSizes[ring]) * Math.PI * 2 - Math.PI / 2;
+        out.push({
+          x: cx + Math.cos(a) * radius * ring,
+          y: cy + Math.sin(a) * radius * ring,
+        });
+        placed += 1;
+      }
+    }
+    ring += 1;
+  }
+  return out.slice(0, count);
+}
+
+function gridPositions(count, cx, cy, cols, gap, rowGap = gap) {
+  const rows = Math.ceil(count / cols);
+  const w = (cols - 1) * gap;
+  const h = (rows - 1) * rowGap;
+  return Array.from({ length: count }, (_, i) => {
+    const r = Math.floor(i / cols);
+    const c = i % cols;
+    return { x: cx - w / 2 + c * gap, y: cy - h / 2 + r * rowGap };
+  });
+}
+
+// ---------- step definitions ----------
+const STEPS = [
+  {
+    title: "1 · A home team",
+    body: "8–12 lecturers cluster into a home team. They primarily teach one specific group of students or research.",
+  },
+  {
+    title: "2 · The core team within",
+    body: "5–7 of those lecturers form the core team. They also develop and organise education and run daily operations.",
+  },
+  {
+    title: "3 · Four blocks a year",
+    body: "Staffing each block starts inside the home team. Lecturers from other teams move in to top up the staffing — a dynamic flow between blocks.",
+  },
+  {
+    title: "4 · Three home teams",
+    body: "Year 1 and Year 2 each have a home team running four blocks. Year 3+4 has its own home team running one big year-long container: Placements / Minors / Graduation.",
+  },
+  {
+    title: "5 · Themes weave through",
+    body: "Four themes — TED, DDE, TMO, THO — run through every year. Three theme experts per theme develop the content across all four years.",
+  },
+  {
+    title: "6 · Big picture",
+    body: "Every block in Year 1 and Year 2 is co-organised by 1 home-team member and 1 theme expert. In Year 3+4 the four themes weave through Placements, Minors and Graduation.",
+  },
+];
+
+// ---------- per-step layout computers ----------
+// Returns a Map<id, {x, y, size, role, opacity, accent}>
+//
+// step is 0-indexed.
+
+function layoutForStep(step, tweaks) {
+  const map = new Map();
+  const cx = STAGE_W / 2;
+  const cy = STAGE_H / 2;
+
+  // helpers for adding people
+  const add = (id, x, y, opts = {}) => {
+    map.set(id, { x, y, size: 56, opacity: 1, role: "home", ...opts });
+  };
+
+  if (step === 0) {
+    // One home team — 10 lecturers, friendly cluster, large.
+    const team = HOME_TEAMS.y1.members;
+    const positions = clusterPositions(team.length, cx, cy + 20, 90);
+    team.forEach((m, i) => {
+      const p = positions[i];
+      add(m.id, p.x - 35, p.y - 35, { size: 70, role: "home" });
+    });
+    return map;
+  }
+
+  if (step === 1) {
+    // Reveal core team — same cluster but core (first 6) ring tightly in center,
+    // remaining 4 push slightly out.
+    const team = HOME_TEAMS.y1.members;
+    const core = team.filter((m) => m.role === "core");
+    const rest = team.filter((m) => m.role === "home");
+    // 6 core in a ring (no centre avatar), first one at upper-left
+    core.forEach((m, i) => {
+      const a = (i / core.length) * Math.PI * 2 - Math.PI * 0.75;
+      const r = 110;
+      const px = cx + Math.cos(a) * r;
+      const py = cy + 20 + Math.sin(a) * r;
+      add(m.id, px - 35, py - 35, { size: 70, role: "core" });
+    });
+    // outer ring of 4 — rotated 45° so they sit at the diagonals
+    // (NE / SE / SW / NW) and leave the N/E/S/W lanes clear for labels.
+    rest.forEach((m, i) => {
+      const a = (i / rest.length) * Math.PI * 2 - Math.PI / 4;
+      const r = 250;
+      add(m.id, cx + Math.cos(a) * r - 35, cy + 20 + Math.sin(a) * r - 35, {
+        size: 70, role: "home",
+      });
+    });
+    return map;
+  }
+
+  if (step === 2) {
+    // 4 blocks across a year of one home team.
+    // Core team (6) is STABLE — the same 6 lecturers appear in every block.
+    // Visitors flow in per block, each with a block-specific border colour.
+    const blockX = [180, 460, 740, 1020];
+    const team = HOME_TEAMS.y1.members;
+    const core = team.filter((m) => m.role === "core");
+    const nonCore = team.filter((m) => m.role === "home");
+
+    // Core area: 3-col x 2-row grid in the FIRST block — these are the
+    // "real" moveable avatars. Static clones get rendered for blocks 2-4.
+    core.forEach((m, i) => {
+      const col = i % 3;
+      const row = Math.floor(i / 3);
+      const x = blockX[0] + (col - 1) * 44 - 18;
+      const y = 280 + row * 50 - 18;
+      add(m.id, x, y, { size: 36, role: "core" });
+    });
+
+    // Hide non-core home members for this step (they fade back in step 3).
+    nonCore.forEach((m) => {
+      add(m.id, blockX[0], 280, { size: 0, opacity: 0 });
+    });
+
+    // Visitors: 3 per block, in a row below the core stack, with a
+    // block-specific border colour.
+    VISITORS_Y1.forEach((v) => {
+      const bi = v.block;
+      const i = parseInt(v.id.slice(-1), 10);
+      const x = blockX[bi] + (i - 1) * 44 - 18;
+      const y = 470 - 18;
+      add(v.id, x, y, {
+        size: 36,
+        role: "visitor",
+        borderColor: BLOCK_TINTS[bi],
+      });
+    });
+    return map;
+  }
+
+  if (step === 3 || step === 4 || step === 5) {
+    // 3 rows for years; 4 columns for blocks.
+    // For step 5 (final), tweaks may filter year focus.
+    const yearOrder = ["y1", "y2", "y34"];
+    const yearY = { y1: 200, y2: 400, y34: 600 };
+    const blockX = [330, 540, 750, 960];
+
+    const yearFocus = tweaks.yearFocus || "all";
+    const showThemes = step >= 4 && tweaks.showThemes !== false;
+    const showBlocks = tweaks.showBlocks !== false;
+    const showCore = tweaks.showCore !== false;
+
+    yearOrder.forEach((yk) => {
+      const team = HOME_TEAMS[yk].members;
+      const visible = yearFocus === "all" || yearFocus === yk;
+      const opacity = visible ? 1 : 0.18;
+      const yRow = yearY[yk];
+
+      // Home team grid on the LEFT — 5 cols × 2 rows so labels above stay readable
+      team.forEach((m, i) => {
+        const col = i % 5;
+        const row = Math.floor(i / 5);
+        const cxg = 60 + col * 32;
+        const cyg = yearY[yk] + 22 + row * 28;
+        const role = m.role === "core" && showCore ? "core" : "home";
+        add(m.id, cxg - 12, cyg - 12, { size: 24, role, opacity });
+      });
+
+      // 4 block badges across each row — we draw them in the canvas chrome,
+      // but place 1 home-org + 1 theme-expert avatar for each block.
+      if (showBlocks) {
+        for (let bi = 0; bi < 4; bi++) {
+          // organiser pair: one core member + one theme expert
+          const homeOrg = team[bi]; // core members are first
+          const theme = themeForBlock(yk, bi);
+          const expert = THEME_EXPERTS.find(
+            (e) => e.themeKey === theme.key
+          );
+          // We can't reuse the same person id in two slots. So we add NEW
+          // virtual ids for the organiser-pair badge: based on the year+block
+          // referencing the original. To keep stable transitions we just
+          // duplicate by offsetting the block-badge position from the home
+          // team — and for theme expert we use a cloned id "themeKey-e0-yk-bi".
+          // But to keep avatar stable across steps, let's place the actual
+          // home-team member in ALSO their row — and just duplicate visually
+          // for the badge with a synthesised id (only when step >= 3).
+          // Simpler: we do NOT include the badge organiser pair via the
+          // movable avatar map — we draw them as static SVG inside the block
+          // chrome instead. So the avatar map is only for movable people.
+        }
+      }
+    });
+
+    // Theme experts: 3 per theme, vertical column on right side per theme.
+    // Themes columns sit OVER the block columns once toggled on.
+    if (showThemes) {
+      THEMES.forEach((th, ti) => {
+        const x = blockX[ti];
+        const experts = THEME_EXPERTS.filter((e) => e.themeKey === th.key);
+        // Place experts above the year rows in a horizontal triple
+        experts.forEach((e, i) => {
+          add(e.id, x - 16 + (i - 1) * 40, 90 - 16, {
+            size: 32, role: "theme", accent: th.tint, borderColor: th.color,
+          });
+        });
+      });
+    } else {
+      // Park them off-screen / faded
+      THEME_EXPERTS.forEach((e, i) => {
+        add(e.id, 1180 + (i % 4) * 0, 30 + Math.floor(i / 4) * 24, {
+          size: 0, role: "theme", opacity: 0,
+        });
+      });
+    }
+
+    // Visitors — fade them out (they were the focus in step 2)
+    VISITORS_Y1.forEach((v) => {
+      add(v.id, 1200, 700, { size: 0, opacity: 0, role: "visitor" });
+    });
+    return map;
+  }
+
+  return map;
+}
+
+// ---------- chrome / overlay ----------
+// Static decorative chrome rendered per step (block columns, year labels, theme rails).
+function ChromeOverlay({ step, tweaks }) {
+  if (step === 0) return null;
+
+  // Step 1 — single home-team cluster with core/full circles.
+  if (step === 1) {
+    const cx = 640, cy = 380;
+    return (
+      <svg className="chrome" viewBox={`0 0 ${STAGE_W} ${STAGE_H}`} width={STAGE_W} height={STAGE_H}>
+        {/* Full home team — thin grey */}
+        <circle cx={cx} cy={cy} r={320} fill="none"
+          stroke="#BDC2C6" strokeWidth="1.5" />
+        {/* Core team — orange dashed */}
+        <circle cx={cx} cy={cy} r={170} fill="none"
+          stroke="#EE7622" strokeWidth="2.5" strokeDasharray="6 6" />
+        {/* HOME TEAM label — sits on the WEST lane (kept clear by the
+             diagonal avatar layout). */}
+        <g>
+          <rect x={cx - 488} y={cy - 14} width={172} height={28} rx={14}
+            fill="#fff" stroke="#BDC2C6" strokeWidth="1" />
+          <text x={cx - 402} y={cy + 5} textAnchor="middle"
+            fontFamily="Open Sans" fontWeight="800" fontSize="12"
+            fill="#5B6670" letterSpacing="2">
+            HOME TEAM · 8–12
+          </text>
+          {/* leader line from label to grey ring */}
+          <line x1={cx - 316} y1={cy} x2={cx - 320} y2={cy}
+            stroke="#BDC2C6" strokeWidth="1.2" />
+        </g>
+        {/* CORE TEAM label — sits on the EAST lane. */}
+        <g>
+          <rect x={cx + 316} y={cy - 14} width={168} height={28} rx={14}
+            fill="#fff" stroke="#EE7622" strokeWidth="1.5" />
+          <text x={cx + 400} y={cy + 5} textAnchor="middle"
+            fontFamily="Open Sans" fontWeight="800" fontSize="12"
+            fill="#EE7622" letterSpacing="2">
+            CORE TEAM · 5–7
+          </text>
+          {/* leader line from grey ring → across to label, dashed orange */}
+          <line x1={cx + 170} y1={cy} x2={cx + 316} y2={cy}
+            stroke="#EE7622" strokeWidth="1.5" strokeDasharray="4 4" />
+        </g>
+      </svg>
+    );
+  }
+
+  const yearOrder = ["y1", "y2", "y34"];
+  const yearY = { y1: 200, y2: 400, y34: 600 };
+  const blockX = [330, 540, 750, 960];
+  const yearFocus = tweaks.yearFocus || "all";
+  const showThemes = step >= 4 && tweaks.showThemes !== false;
+  const showBlocks = tweaks.showBlocks !== false;
+
+  // Step 2 (single year, big block columns)
+  if (step === 2) {
+    const cols = [180, 460, 740, 1020];
+    return (
+      <svg className="chrome" viewBox={`0 0 ${STAGE_W} ${STAGE_H}`} width={STAGE_W} height={STAGE_H}>
+        {/* year axis */}
+        <line x1="80" y1="170" x2="1200" y2="170" stroke="#BDC2C6" strokeWidth="1.5" strokeDasharray="4 6" />
+        <text x="80" y="160" fontFamily="Open Sans" fontWeight="800" fontSize="13" fill="#5B6670" letterSpacing="2">
+          ONE YEAR · YEAR 1 HOME TEAM
+        </text>
+
+        {/* Block columns */}
+        {cols.map((x, i) => (
+          <g key={i}>
+            <rect
+              x={x - 95} y={195} width={190} height={350}
+              rx={14} fill="#fff" stroke="#DEE0E2" strokeWidth="1"
+            />
+            <text x={x} y={222} textAnchor="middle" fontFamily="Open Sans" fontWeight="800" fontSize="13" fill="#EE7622" letterSpacing="2">
+              BLOCK {i + 1}
+            </text>
+            {/* divider between core and visitors */}
+            <line x1={x - 75} y1={400} x2={x + 75} y2={400}
+              stroke="#DEE0E2" strokeWidth="1" strokeDasharray="2 4" />
+            <text x={x} y={394} textAnchor="middle" fontFamily="Open Sans"
+              fontWeight="700" fontSize="9" fill="#5B6670" letterSpacing="1.5">
+              FROM OTHER HOME TEAMS
+            </text>
+          </g>
+        ))}
+
+        {/* Stable-core ribbon: a horizontal band behind the core grids */}
+        <rect x={cols[0] - 95} y={252} width={cols[3] + 95 - (cols[0] - 95)} height={108}
+          rx={10} fill="#FEF5EC" opacity="0.55" />
+        <text x={cols[0] - 80} y={246} fontFamily="Open Sans" fontWeight="800"
+          fontSize="11" fill="#EE7622" letterSpacing="1.8">
+          CORE TEAM · STABLE ACROSS EVERY BLOCK
+        </text>
+
+        {/* Connecting line showing core continuity */}
+        <line x1={cols[0] + 75} y1={306} x2={cols[1] - 75} y2={306}
+          stroke="#EE7622" strokeWidth="1.5" strokeDasharray="3 4" />
+        <line x1={cols[1] + 75} y1={306} x2={cols[2] - 75} y2={306}
+          stroke="#EE7622" strokeWidth="1.5" strokeDasharray="3 4" />
+        <line x1={cols[2] + 75} y1={306} x2={cols[3] - 75} y2={306}
+          stroke="#EE7622" strokeWidth="1.5" strokeDasharray="3 4" />
+
+        {/* Block-tint legend tags */}
+        {cols.map((x, i) => (
+          <g key={`tint-${i}`}>
+            <circle cx={x - 78} cy={222 - 5} r={5} fill={BLOCK_TINTS[i]} />
+          </g>
+        ))}
+
+        {/* Footnote */}
+        <text x={STAGE_W / 2} y={680} textAnchor="middle" fontFamily="Open Sans"
+          fontStyle="italic" fontSize="13" fill="#5B6670">
+          Same six core lecturers, four different intakes — staffing is dynamic between blocks.
+        </text>
+      </svg>
+    );
+  }
+
+  // Steps 3-5 — multi-year overview
+  return (
+    <svg className="chrome" viewBox={`0 0 ${STAGE_W} ${STAGE_H}`} width={STAGE_W} height={STAGE_H}>
+      {/* Year row labels */}
+      {yearOrder.map((yk) => {
+        const visible = yearFocus === "all" || yearFocus === yk;
+        return (
+          <g key={yk} opacity={visible ? 1 : 0.25}>
+            <rect x={32} y={yearY[yk] - 72} width={190} height={150} rx={12}
+              fill="#ECF2F8" stroke="#B8CEE0" strokeWidth="1" />
+            <text x={48} y={yearY[yk] - 50} fontFamily="Open Sans" fontWeight="800" fontSize="11" fill="#00406B" letterSpacing="2">
+              HOME TEAM
+            </text>
+            <text x={48} y={yearY[yk] - 26} fontFamily="Scala" fontWeight="700" fontSize="22" fill="#00406B">
+              {HOME_TEAMS[yk].label}
+            </text>
+            <text x={48} y={yearY[yk] - 6} fontFamily="Open Sans" fontSize="11" fill="#5B6670">
+              8–12 lecturers · 5–7 core
+            </text>
+          </g>
+        );
+      })}
+
+      {/* Semester sequence arrows: S1 → S2 → S3 → S4.
+           Drawn under the badges, above the year-label cards. */}
+      {showBlocks && (() => {
+        const v1 = yearFocus === "all" || yearFocus === "y1";
+        const v2 = yearFocus === "all" || yearFocus === "y2";
+        const both = v1 && v2;
+        const arrowColor = "#EE7622";
+        const xS1R = blockX[1] + 85;  // S1 right edge
+        const xS2L = blockX[2] - 85;  // S2 left edge
+        const xS2R = blockX[3] + 85;  // S2 right edge
+        const xS3R = blockX[3] + 85;  // S3 right edge (same)
+        const xS3L = blockX[2] - 85;  // S3 left edge
+        const xS4R = blockX[1] + 85;  // S4 right edge
+        const yY1 = yearY.y1;
+        const yY2 = yearY.y2;
+        return (
+          <g>
+            {/* S1 → S2 (top row, left to right) */}
+            <g opacity={v1 ? 1 : 0.2}>
+              <line x1={xS1R + 4} y1={yY1} x2={xS2L - 10} y2={yY1}
+                stroke={arrowColor} strokeWidth="2.2" />
+              <polygon points={`${xS2L - 10},${yY1 - 6} ${xS2L},${yY1} ${xS2L - 10},${yY1 + 6}`} fill={arrowColor} />
+            </g>
+            {/* S2 → S3 (right side, top to bottom) */}
+            <g opacity={both ? 1 : 0.2}>
+              <line x1={xS2R + 14} y1={yY1 + 60} x2={xS2R + 14} y2={yY2 - 70}
+                stroke={arrowColor} strokeWidth="2.2" />
+              <polygon points={`${xS2R + 8},${yY2 - 70} ${xS2R + 14},${yY2 - 60} ${xS2R + 20},${yY2 - 70}`} fill={arrowColor} />
+            </g>
+            {/* S3 → S4 (bottom row, right to left) */}
+            <g opacity={v2 ? 1 : 0.2}>
+              <line x1={xS3L - 4} y1={yY2} x2={xS4R + 10} y2={yY2}
+                stroke={arrowColor} strokeWidth="2.2" />
+              <polygon points={`${xS4R + 10},${yY2 - 6} ${xS4R},${yY2} ${xS4R + 10},${yY2 + 6}`} fill={arrowColor} />
+            </g>
+          </g>
+        );
+      })()}
+
+      {/* Semester containers — wrap pairs of blocks per year.
+           Y1: S1 = blocks 1+2 (left), S2 = blocks 3+4 (right).
+           Y2: S3 = blocks 3+4 (right), S4 = blocks 1+2 (left).
+           Year 3+4 has no semester structure. */}
+      {showBlocks && ["y1", "y2"].map((yk) => {
+        const visible = yearFocus === "all" || yearFocus === yk;
+        const semLabels = yk === "y1"
+          ? ["SEMESTER 1", "SEMESTER 2"]
+          : ["SEMESTER 4", "SEMESTER 3"];
+        return [0, 1].map((sIdx) => {
+          const xL = blockX[sIdx * 2] - 85;
+          const xR = blockX[sIdx * 2 + 1] + 85;
+          const w = xR - xL;
+          const yTop = yearY[yk] - 72;
+          const h = 130;
+          return (
+            <g key={`sem-${yk}-${sIdx}`} opacity={visible ? 1 : 0.18}>
+              <rect x={xL} y={yTop} width={w} height={h} rx={16}
+                fill="#ECF2F8" stroke="#B8CEE0" strokeWidth="1.2"
+                strokeDasharray="3 4" />
+              <text x={xL + 14} y={yTop + 16} fontFamily="Open Sans"
+                fontWeight="800" fontSize="10" fill="#00406B"
+                letterSpacing="2">
+                {semLabels[sIdx]}
+              </text>
+            </g>
+          );
+        });
+      })}
+
+      {/* Theme rails — each theme is a single dashed path that weaves through
+           the year rows so it always lands on the block holding that theme. */}
+      {showThemes && THEMES.map((th, ti) => {
+        const xHeader = blockX[ti];
+        const xY1  = blockX[BLOCK_THEME_ORDER.y1.indexOf(th.key)];
+        const xY2  = blockX[BLOCK_THEME_ORDER.y2.indexOf(th.key)];
+        const xY34 = blockX[BLOCK_THEME_ORDER.y34.indexOf(th.key)];
+        const yHeader = 78;
+        const yY1  = yearY.y1;
+        const yY2  = yearY.y2;
+        const yY34 = yearY.y34 + 33; // theme marker inside the wide y34 box
+        // Build a smooth path from header through each year waypoint
+        const seg = (x1, y1, x2, y2) => {
+          const my = (y1 + y2) / 2;
+          return `C ${x1} ${my}, ${x2} ${my}, ${x2} ${y2}`;
+        };
+        const d = [
+          `M ${xHeader} ${yHeader}`,
+          seg(xHeader, yHeader, xY1, yY1),
+          seg(xY1, yY1, xY2, yY2),
+          seg(xY2, yY2, xY34, yY34),
+        ].join(" ");
+        return (
+          <g key={th.key}>
+            <path d={d} stroke={th.color} strokeWidth="2"
+              strokeDasharray="2 5" fill="none" opacity="0.55"
+              strokeLinecap="round" />
+            <rect x={xHeader - 60} y={30} width={120} height={48} rx={10} fill={th.color} />
+            <text x={xHeader} y={50} textAnchor="middle" fontFamily="Open Sans" fontWeight="800" fontSize="14" fill="#fff" letterSpacing="2">
+              {th.key}
+            </text>
+            <text x={xHeader} y={68} textAnchor="middle" fontFamily="Open Sans" fontWeight="600" fontSize="9.5" fill="#fff" opacity="0.95">
+              {th.label}
+            </text>
+          </g>
+        );
+      })}
+
+      {/* Block badges */}
+      {showBlocks && yearOrder.map((yk) => {
+        const visible = yearFocus === "all" || yearFocus === yk;
+
+        // Year 3+4 — one wide container that holds all four themes,
+        // titled "Placements / Minors / Graduation" (no per-block split).
+        if (yk === "y34") {
+          const xL = blockX[0] - 75;
+          const xR = blockX[3] + 75;
+          const w = xR - xL;
+          return (
+            <g key="y34-wide" opacity={visible ? 1 : 0.18}>
+              <rect
+                x={xL} y={yearY[yk] - 50} width={w} height={100}
+                rx={14}
+                fill="#FEF5EC"
+                stroke="#EE7622"
+                strokeWidth="1.5"
+              />
+              <text x={xL + 18} y={yearY[yk] - 28} fontFamily="Open Sans" fontWeight="800" fontSize="10" fill="#EE7622" letterSpacing="2">
+                YEAR 3 + 4
+              </text>
+              <text x={xL + 18} y={yearY[yk] - 8} fontFamily="Scala" fontWeight="700" fontSize="20" fill="#00406B">
+                Placements · Minors · Graduation
+              </text>
+              <text x={xL + 18} y={yearY[yk] + 14} fontFamily="Open Sans" fontStyle="italic" fontSize="11" fill="#5B6670">
+                no fixed blocks — themes run through the whole year
+              </text>
+              {/* Theme markers inside the wide block, only when themes layer is on */}
+              {showThemes && THEMES.map((th, ti) => (
+                <g key={`y34-th-${th.key}`}>
+                  <rect
+                    x={blockX[ti] - 26} y={yearY[yk] + 22}
+                    width={52} height={22} rx={6}
+                    fill={th.color}
+                  />
+                  <text x={blockX[ti]} y={yearY[yk] + 37} textAnchor="middle"
+                    fontFamily="Open Sans" fontWeight="800" fontSize="11" fill="#fff" letterSpacing="1.5">
+                    {th.key}
+                  </text>
+                </g>
+              ))}
+            </g>
+          );
+        }
+
+        // Year 1 / Year 2 — four block cards
+        return blockX.map((x, bi) => {
+          const team = HOME_TEAMS[yk].members;
+          const homeOrg = team[bi]; // core member as block organiser
+          const theme = themeForBlock(yk, bi);
+          const expert = THEME_EXPERTS.find((e) => e.themeKey === theme.key);
+          return (
+            <g key={`${yk}-${bi}`} opacity={visible ? 1 : 0.18}>
+              <rect
+                x={x - 75} y={yearY[yk] - 50} width={150} height={100}
+                rx={12} fill="#fff" stroke={showThemes ? theme.color : "#DEE0E2"} strokeWidth={showThemes ? 1.5 : 1}
+              />
+              <text x={x - 60} y={yearY[yk] - 30} fontFamily="Open Sans" fontWeight="800" fontSize="10" fill="#5B6670" letterSpacing="1.5">
+                BLOCK {yk === "y2" ? [3, 4, 1, 2][bi] : bi + 1}
+              </text>
+              {showThemes && (
+                <text x={x + 60} y={yearY[yk] - 30} textAnchor="end" fontFamily="Open Sans" fontWeight="800" fontSize="10" fill={theme.color} letterSpacing="1.5">
+                  {theme.key}
+                </text>
+              )}
+              {/* organiser pair label */}
+              <text x={x} y={yearY[yk] + 38} textAnchor="middle" fontFamily="Open Sans" fontWeight="600" fontSize="9.5" fill="#5B6670">
+                organised by 1 + 1
+              </text>
+            </g>
+          );
+        });
+      })}
+
+      {/* Step 5 (recap): annotation showing the 1+1 pair */}
+      {step === 5 && (
+        <g>
+          <rect x={760} y={480} width={300} height={120} rx={14} fill="#FEF5EC" stroke="#EE7622" strokeWidth="1.5" />
+          <text x={780} y={510} fontFamily="Open Sans" fontWeight="800" fontSize="11" fill="#EE7622" letterSpacing="2">
+            BLOCK ORGANISER PAIR
+          </text>
+          <text x={780} y={538} fontFamily="Scala" fontWeight="700" fontSize="20" fill="#00406B">
+            1 home + 1 theme
+          </text>
+          <text x={780} y={565} fontFamily="Open Sans" fontSize="12" fill="#243747">
+            One home-team member co-runs the block
+          </text>
+          <text x={780} y={582} fontFamily="Open Sans" fontSize="12" fill="#243747">
+            with one theme expert from TED/DDE/TMO/THO.
+          </text>
+        </g>
+      )}
+    </svg>
+  );
+}
+
+// ---------- block organiser pair badges (drawn as small avatars on top) ----------
+// Static clones of the core team across blocks 2–4 (step 2 only).
+// Block 1 hosts the "real" moveable avatars; the others are visual
+// duplicates (same seedId, so same face) to communicate that the same
+// six people staff every block.
+function CoreClones({ step }) {
+  if (step !== 2) return null;
+  const blockX = [180, 460, 740, 1020];
+  const core = HOME_TEAMS.y1.members.filter((m) => m.role === "core");
+  const out = [];
+  for (let bi = 1; bi < 4; bi++) {
+    core.forEach((m, i) => {
+      const col = i % 3;
+      const row = Math.floor(i / 3);
+      const x = blockX[bi] + (col - 1) * 44 - 18;
+      const y = 280 + row * 50 - 18;
+      out.push(
+        <div
+          key={`core-clone-b${bi}-${m.id}`}
+          className="badge-avatar core-clone"
+          style={{ position: "absolute", left: x, top: y }}
+        >
+          <Person id={`core-clone-b${bi}-${m.id}`} seedId={m.id} role="core" size={36} />
+        </div>
+      );
+    });
+  }
+  return <>{out}</>;
+}
+
+function BlockOrganiserBadges({ step, tweaks }) {
+  if (step < 3) return null;
+  if (tweaks.showBlocks === false) return null;
+
+  const yearOrder = ["y1", "y2", "y34"];
+  const yearY = { y1: 200, y2: 400, y34: 600 };
+  const blockX = [330, 540, 750, 960];
+  const yearFocus = tweaks.yearFocus || "all";
+  const showThemes = step >= 4 && tweaks.showThemes !== false;
+
+  const badges = [];
+  yearOrder.forEach((yk) => {
+    const visible = yearFocus === "all" || yearFocus === yk;
+
+    // Year 3+4 — show the THIRD theme expert (index 2) above each theme
+    // marker inside the wide Placements / Minors / Graduation container.
+    if (yk === "y34") {
+      if (!showThemes) return;
+      THEMES.forEach((theme, ti) => {
+        const experts = THEME_EXPERTS.filter((e) => e.themeKey === theme.key);
+        const expert = experts[2];
+        if (!expert) return;
+        badges.push(
+          <div
+            key={`badge-y34-${theme.key}`}
+            className="badge-avatar"
+            style={{
+              position: "absolute",
+              left: blockX[ti] + 30,
+              top: yearY.y34 + 19,
+              opacity: visible ? 1 : 0.2,
+            }}
+          >
+            <Person id={`badge-y34-${expert.id}`} seedId={expert.id} role="theme" size={28} accent={theme.tint} borderColor={theme.color} />
+          </div>
+        );
+      });
+      return;
+    }
+
+    blockX.forEach((x, bi) => {
+      const homeOrg = HOME_TEAMS[yk].members[bi];
+      const theme = themeForBlock(yk, bi);
+      // The 1 theme expert who co-organises this block.
+      // Y1 uses the first of the trio, Y2 uses the second — different
+      // people in the two years, but both still drawn from the top-row
+      // set of three. seedId guarantees the face matches the rail above.
+      const expertIdx = yk === "y1" ? 0 : 1;
+      const experts = THEME_EXPERTS.filter((e) => e.themeKey === theme.key);
+      const expert = experts[expertIdx];
+
+      badges.push(
+        <div
+          key={`badge-${yk}-${bi}-h`}
+          className="badge-avatar"
+          style={{
+            position: "absolute",
+            left: x - 26,
+            top: yearY[yk] - 6,
+            opacity: visible ? 1 : 0.2,
+          }}
+        >
+          <Person id={`badge-${yk}-${bi}-h-${homeOrg.id}`} seedId={homeOrg.id} role="core" size={28} />
+        </div>
+      );
+      if (showThemes) {
+        badges.push(
+          <div
+            key={`badge-${yk}-${bi}-t`}
+            className="badge-avatar"
+            style={{
+              position: "absolute",
+              left: x + 2,
+              top: yearY[yk] - 6,
+              opacity: visible ? 1 : 0.2,
+            }}
+          >
+            <Person id={`badge-${yk}-${bi}-t-${expert.id}`} seedId={expert.id} role="theme" size={28} accent={theme.tint} borderColor={theme.color} />
+          </div>
+        );
+      }
+    });
+  });
+  return <>{badges}</>;
+}
+
+// ---------- main app ----------
+
+const ALL_PEOPLE_IDS = [
+  ...Object.values(HOME_TEAMS).flatMap((t) => t.members.map((m) => m.id)),
+  ...THEME_EXPERTS.map((e) => e.id),
+  ...VISITORS_Y1.map((v) => v.id),
+];
+
+const TWEAK_DEFAULTS = /*EDITMODE-BEGIN*/{
+  "showCore": true,
+  "showThemes": true,
+  "showBlocks": true,
+  "yearFocus": "all"
+}/*EDITMODE-END*/;
+
+function App() {
+  const [step, setStep] = React.useState(0);
+  const [tweaks, setTweak] = useTweaks(TWEAK_DEFAULTS);
+  const [tweaksOpen, setTweaksOpen] = React.useState(false);
+
+  // Compute per-id positions for current step
+  const layout = React.useMemo(() => layoutForStep(step, tweaks), [step, tweaks]);
+
+  // Step navigation
+  const goPrev = () => setStep((s) => Math.max(0, s - 1));
+  const goNext = () => setStep((s) => Math.min(STEPS.length - 1, s + 1));
+
+  // Keyboard
+  React.useEffect(() => {
+    const handler = (e) => {
+      if (e.key === "ArrowRight") goNext();
+      if (e.key === "ArrowLeft") goPrev();
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, []);
+
+  return (
+    <div className="page">
+      <header className="page-header">
+        <div className="brand">
+          <img src={(window.__resources && window.__resources.logoMark) || "assets/logo-buas-mark.png"} alt="BUas" className="brand-mark" />
+          <div>
+            <div className="eyebrow">BUas Tourism · team structure</div>
+            <h1 className="title">How a home team works</h1>
+          </div>
+        </div>
+        <div className="legend">
+          <span className="legend-item"><span className="legend-dot home"></span>Home team</span>
+          <span className="legend-item"><span className="legend-dot core"></span>Core team</span>
+          <span className="legend-item"><span className="legend-dot theme"></span>Theme expert</span>
+          <span className="legend-item"><span className="legend-dot visitor"></span>Visiting lecturer</span>
+        </div>
+      </header>
+
+      {/* Step pills */}
+      <nav className="stepper" role="tablist" aria-label="Steps">
+        {STEPS.map((s, i) => (
+          <button
+            key={i}
+            className={`step-pill ${i === step ? "active" : ""} ${i < step ? "done" : ""}`}
+            onClick={() => setStep(i)}
+            aria-current={i === step}
+          >
+            <span className="step-num">{i + 1}</span>
+            <span className="step-label">{s.title.replace(/^\d+\s·\s/, "")}</span>
+          </button>
+        ))}
+      </nav>
+
+      {/* Stage */}
+      <div className="stage-wrap">
+        <div className="stage" style={{ width: STAGE_W, height: STAGE_H }}>
+          <ChromeOverlay step={step} tweaks={tweaks} />
+          <CoreClones step={step} />
+          <BlockOrganiserBadges step={step} tweaks={tweaks} />
+          {ALL_PEOPLE_IDS.map((id) => {
+            const pos = layout.get(id);
+            const visible = !!pos && (pos.size > 0) && (pos.opacity > 0);
+            const x = pos ? pos.x : STAGE_W / 2;
+            const y = pos ? pos.y : STAGE_H / 2;
+            const size = pos ? pos.size : 56;
+            const role = pos ? pos.role : "home";
+            const opacity = pos ? pos.opacity : 0;
+            const accent = pos ? pos.accent : undefined;
+            return (
+              <div
+                key={id}
+                className="person-wrap"
+                style={{
+                  position: "absolute",
+                  left: 0,
+                  top: 0,
+                  transform: `translate(${x}px, ${y}px)`,
+                  opacity,
+                  pointerEvents: visible ? "auto" : "none",
+                }}
+              >
+                <Person id={id} role={role} size={size} accent={accent} borderColor={pos && pos.borderColor} showCornerTag={step <= 1} />
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Description + nav */}
+      <footer className="caption-bar">
+        <div className="caption">
+          <div className="caption-eyebrow">Step {step + 1} of {STEPS.length}</div>
+          <h2 className="caption-title">{STEPS[step].title.replace(/^\d+\s·\s/, "")}</h2>
+          <p className="caption-body">{STEPS[step].body}</p>
+        </div>
+        <div className="nav-buttons">
+          <button className="btn ghost" onClick={goPrev} disabled={step === 0}>← Prev</button>
+          <button className="btn primary" onClick={goNext} disabled={step === STEPS.length - 1}>
+            {step === STEPS.length - 1 ? "Done" : "Next →"}
+          </button>
+        </div>
+      </footer>
+
+      {/* Tweaks panel */}
+      <TweaksPanel open={tweaksOpen} onOpenChange={setTweaksOpen} title="Tweaks">
+        <TweakSection title="Year focus">
+          <TweakSelect
+            value={tweaks.yearFocus}
+            onChange={(v) => setTweak("yearFocus", v)}
+            options={[
+              { value: "all", label: "All years" },
+              { value: "y1", label: "Year 1 only" },
+              { value: "y2", label: "Year 2 only" },
+              { value: "y34", label: "Year 3+4 only" },
+            ]}
+          />
+        </TweakSection>
+        <TweakSection title="Layers">
+          <TweakToggle
+            label="Core team highlight"
+            value={tweaks.showCore}
+            onChange={(v) => setTweak("showCore", v)}
+          />
+          <TweakToggle
+            label="Theme rails (TED / DDE / TMO / THO)"
+            value={tweaks.showThemes}
+            onChange={(v) => setTweak("showThemes", v)}
+          />
+          <TweakToggle
+            label="Block badges"
+            value={tweaks.showBlocks}
+            onChange={(v) => setTweak("showBlocks", v)}
+          />
+        </TweakSection>
+      </TweaksPanel>
+    </div>
+  );
+}
+
+if (!window.__SKIP_AUTO_RENDER) {
+  ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+}
